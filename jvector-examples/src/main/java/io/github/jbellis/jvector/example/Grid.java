@@ -17,6 +17,7 @@
 package io.github.jbellis.jvector.example;
 
 import io.github.jbellis.jvector.disk.BufferedRandomAccessWriter;
+import io.github.jbellis.jvector.disk.RandomAccessWriter;
 import io.github.jbellis.jvector.disk.ReaderSupplierFactory;
 import io.github.jbellis.jvector.example.benchmarks.AccuracyBenchmark;
 import io.github.jbellis.jvector.example.benchmarks.BenchmarkTablePrinter;
@@ -494,18 +495,13 @@ public class Grid {
         var identityMapper = new OrdinalMapper.IdentityMapper(floatVectors.size() - 1);
         Map<FeatureId, IntFunction<Feature.State>> suppliers = new EnumMap<>(FeatureId.class);
 
-        RandomAccessOnDiskGraphIndexWriter writer;
-        if (useParallelConstruction) {
-            var builder = new OnDiskParallelGraphIndexWriter.Builder(onHeapGraph, outPath);
-            builder.withMapper(identityMapper);
-            addFeaturesToBuilder(builder, features, onHeapGraph, floatVectors, pq, constructionMetrics, suppliers);
-            writer = builder.build();
-        } else {
-            var builder = new OnDiskGraphIndexWriter.Builder(onHeapGraph, outPath);
-            builder.withMapper(identityMapper);
-            addFeaturesToBuilder(builder, features, onHeapGraph, floatVectors, pq, constructionMetrics, suppliers);
-            writer = builder.build();
-        }
+        AbstractGraphIndexWriter.Builder<? extends RandomAccessOnDiskGraphIndexWriter, RandomAccessWriter> builder =
+                useParallelConstruction
+                        ? new OnDiskParallelGraphIndexWriter.Builder(onHeapGraph, outPath)
+                        : new OnDiskGraphIndexWriter.Builder(onHeapGraph, outPath);
+        builder.withMapper(identityMapper);
+        addFeaturesToBuilder(builder, features, onHeapGraph, floatVectors, pq, constructionMetrics, suppliers);
+        RandomAccessOnDiskGraphIndexWriter writer = builder.build();
         return new BuilderWithSuppliers(writer, suppliers);
     }
 

@@ -27,6 +27,8 @@ import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -35,10 +37,18 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+
+import static org.junit.Assert.assertEquals;
 
 @ThreadLeakScope(ThreadLeakScope.Scope.NONE)
 public class TestRandomAccessOnDiskGraphIndexWriter extends LuceneTestCase {
+    private static final VectorTypeSupport vectorTypeSupport = VectorizationProvider.getInstance().getVectorTypeSupport();
+
     private Path testDirectory;
 
 
@@ -129,6 +139,107 @@ public class TestRandomAccessOnDiskGraphIndexWriter extends LuceneTestCase {
              var onDiskGraph = OnDiskGraphIndex.load(readerSupplier);
              TestUtil.assertGraphEquals(graph, onDiskGraph);
              TestOnDiskGraphIndex.validateVectors(onDiskGraph.getView(), ravv);
+        }
+    }
+
+    @Test
+    public void testOrdinalHolesOnePhase() throws IOException {
+        testGraphWriteWithHoles(false);
+    }
+
+    @Test
+    public void testOrdinalHolesTwoPhase() throws IOException {
+        testGraphWriteWithHoles(true);
+    }
+
+    /**
+     * Exercises the OMITTED-ordinal ("hole") branch of NodeRecordTask for both the batched
+     * (one-phase) and legacy (two-phase / writeFeaturesInline) parallel write paths, using an
+     * OrdinalMapper that leaves gaps in the new ordinal space.
+     */
+    private void testGraphWriteWithHoles(boolean twoPhase) throws IOException {
+        int dimension = 8;
+        int size = 6;
+        int maxConnections = 4;
+        int beamWidth = 20;
+        float alpha = 1.2f;
+        float neighborOverflow = 1.2f;
+
+        var ravv = new ListRandomAccessVectorValues(
+                new ArrayList<>(TestUtil.createRandomVectors(size, dimension)),
+                dimension
+        );
+
+        var builder = new GraphIndexBuilder(
+                ravv,
+                VectorSimilarityFunction.COSINE,
+                maxConnections,
+                beamWidth,
+                neighborOverflow,
+                alpha,
+                false
+        );
+        ImmutableGraphIndex graph = TestUtil.buildSequentially(builder, ravv);
+
+        // Map old ordinals 0..size-1 onto a sparser new ordinal space, leaving holes at new
+        // ordinals 3, 6 and 7 (maxOrdinal is 8, so the disk-resident ordinal space is 0..8).
+        int[] newOrdinals = {0, 1, 2, 4, 5, 8};
+        Map<Integer, Integer> oldToNew = new HashMap<>();
+        for (int i = 0; i < size; i++) {
+            oldToNew.put(i, newOrdinals[i]);
+        }
+        var mapper = new OrdinalMapper.MapMapper(oldToNew);
+        int maxOrdinal = mapper.maxOrdinal();
+        Set<Integer> holeOrdinals = new HashSet<>(List.of(3, 6, 7));
+
+        Path indexPath = testDirectory.resolve("graph_index_holes");
+
+        var suppliers = Feature.singleStateFactory(
+                FeatureId.INLINE_VECTORS,
+                nodeId -> new InlineVectors.State(ravv.getVector(nodeId))
+        );
+
+        try (var writer = new OnDiskParallelGraphIndexWriter.Builder(graph, indexPath)
+                .withParallelDirectBuffers(true)
+                .with(new InlineVectors(ravv.dimension()))
+                .withMapper(mapper)
+                .build()) {
+            if (twoPhase) {
+                for (int oldOrdinal = 0; oldOrdinal < graph.size(0); oldOrdinal++) {
+                    Map<FeatureId, Feature.State> stateMap = Map.of(
+                            FeatureId.INLINE_VECTORS,
+                            new InlineVectors.State(ravv.getVector(oldOrdinal))
+                    );
+                    writer.writeFeaturesInline(mapper.oldToNew(oldOrdinal), stateMap);
+                }
+                writer.write(Map.of());
+            } else {
+                writer.write(suppliers);
+            }
+        }
+
+        try (var readerSupplier = new SimpleMappedReader.Supplier(indexPath)) {
+            var onDiskGraph = OnDiskGraphIndex.load(readerSupplier);
+            // The on-disk L0 record range is [0, maxOrdinal], regardless of the header's
+            // declared layer-0 size (which reflects the source graph's node count).
+            var view = onDiskGraph.getView();
+
+            for (int oldOrdinal = 0; oldOrdinal < size; oldOrdinal++) {
+                int newOrdinal = mapper.oldToNew(oldOrdinal);
+                assertEquals("vector mismatch at new ordinal " + newOrdinal,
+                        ravv.getVector(oldOrdinal), view.getVector(newOrdinal));
+            }
+
+            var zero = vectorTypeSupport.createFloatVector(dimension);
+            for (int newOrdinal = 0; newOrdinal <= maxOrdinal; newOrdinal++) {
+                if (holeOrdinals.contains(newOrdinal)) {
+                    assertEquals("hole at new ordinal " + newOrdinal + " should have no neighbors",
+                            0, view.getNeighborsIterator(0, newOrdinal).size());
+                    assertEquals("hole at new ordinal " + newOrdinal + " should have a zero vector",
+                            zero, view.getVector(newOrdinal));
+                }
+            }
+            view.close();
         }
     }
 

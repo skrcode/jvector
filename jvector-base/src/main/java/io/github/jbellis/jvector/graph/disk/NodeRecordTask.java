@@ -189,19 +189,11 @@ class NodeRecordTask implements Callable<Void> {
                 // never called for them, so nothing here is a gap: the whole record extends
                 // the current run with no flush needed.
                 writer.writeInt(newOrdinal);
-                for (var feature : inlineFeatures) {
-                    for (int i = 0; i < feature.featureSize(); i++) writer.writeByte(0);
-                }
-                writer.writeInt(0); // neighbor count
-                for (int n = 0; n < graph.getDegree(0); n++) writer.writeInt(-1);
+                writeOmittedFeaturesAndEmptyNeighbors(writer);
                 continue;
             }
 
-            if (!graph.containsNode(originalOrdinal)) {
-                throw new IllegalStateException(String.format(
-                        "Ordinal mapper mapped new ordinal %d to non-existing node %d",
-                        newOrdinal, originalOrdinal));
-            }
+            checkNodeExists(newOrdinal, originalOrdinal);
 
             // Ordinal: always owned.
             writer.writeInt(newOrdinal);
@@ -225,24 +217,7 @@ class NodeRecordTask implements Callable<Void> {
             }
 
             // Neighbor section: always owned — extends the current run.
-            var neighbors = view.getNeighborsIterator(0, originalOrdinal);
-            if (neighbors.size() > graph.getDegree(0)) {
-                throw new IllegalStateException(String.format(
-                        "Node %d has more neighbors %d than max degree %d -- run Builder.cleanup()!",
-                        originalOrdinal, neighbors.size(), graph.getDegree(0)));
-            }
-            writer.writeInt(neighbors.size());
-            int n = 0;
-            for (; n < neighbors.size(); n++) {
-                int newNeighbor = ordinalMapper.oldToNew(neighbors.nextInt());
-                if (newNeighbor < 0 || newNeighbor > ordinalMapper.maxOrdinal()) {
-                    throw new IllegalStateException(String.format(
-                            "Neighbor ordinal out of bounds: %d/%d",
-                            newNeighbor, ordinalMapper.maxOrdinal()));
-                }
-                writer.writeInt(newNeighbor);
-            }
-            for (; n < graph.getDegree(0); n++) writer.writeInt(-1);
+            writeNeighborSection(writer, originalOrdinal);
         }
 
         // Final trailing run.
@@ -281,39 +256,64 @@ class NodeRecordTask implements Callable<Void> {
         writer.writeInt(newOrdinal);
 
         if (originalOrdinal == OrdinalMapper.OMITTED) {
-            for (var feature : inlineFeatures) {
-                for (int i = 0; i < feature.featureSize(); i++) writer.writeByte(0);
-            }
-            writer.writeInt(0);
-            for (int n = 0; n < graph.getDegree(0); n++) writer.writeInt(-1);
+            writeOmittedFeaturesAndEmptyNeighbors(writer);
         } else {
-            if (!graph.containsNode(originalOrdinal)) {
-                throw new IllegalStateException(String.format(
-                        "Ordinal mapper mapped new ordinal %d to non-existing node %d",
-                        newOrdinal, originalOrdinal));
-            }
+            checkNodeExists(newOrdinal, originalOrdinal);
             for (var feature : inlineFeatures) {
                 feature.writeInline(writer, featureStateSuppliers.get(feature.id()).apply(originalOrdinal));
             }
-            var neighbors = view.getNeighborsIterator(0, originalOrdinal);
-            if (neighbors.size() > graph.getDegree(0)) {
-                throw new IllegalStateException(String.format(
-                        "Node %d has more neighbors %d than max degree %d -- run Builder.cleanup()!",
-                        originalOrdinal, neighbors.size(), graph.getDegree(0)));
-            }
-            writer.writeInt(neighbors.size());
-            int n = 0;
-            for (; n < neighbors.size(); n++) {
-                int newNeighbor = ordinalMapper.oldToNew(neighbors.nextInt());
-                if (newNeighbor < 0 || newNeighbor > ordinalMapper.maxOrdinal()) {
-                    throw new IllegalStateException(String.format(
-                            "Neighbor ordinal out of bounds: %d/%d",
-                            newNeighbor, ordinalMapper.maxOrdinal()));
-                }
-                writer.writeInt(newNeighbor);
-            }
-            for (; n < graph.getDegree(0); n++) writer.writeInt(-1);
+            writeNeighborSection(writer, originalOrdinal);
         }
+    }
+
+    /**
+     * Writes zero bytes for every inline feature followed by an empty (all-padding) neighbor
+     * section, for an {@link OrdinalMapper#OMITTED} "hole" ordinal. The caller has already
+     * written the new ordinal itself.
+     */
+    private void writeOmittedFeaturesAndEmptyNeighbors(ByteBufferIndexWriter writer) {
+        for (var feature : inlineFeatures) {
+            for (int i = 0; i < feature.featureSize(); i++) writer.writeByte(0);
+        }
+        writer.writeInt(0); // neighbor count
+        for (int n = 0; n < graph.getDegree(0); n++) writer.writeInt(-1);
+    }
+
+    /**
+     * Validates that {@code originalOrdinal} (the value the ordinal mapper produced for
+     * {@code newOrdinal}) actually exists in the graph.
+     */
+    private void checkNodeExists(int newOrdinal, int originalOrdinal) {
+        if (!graph.containsNode(originalOrdinal)) {
+            throw new IllegalStateException(String.format(
+                    "Ordinal mapper mapped new ordinal %d to non-existing node %d",
+                    newOrdinal, originalOrdinal));
+        }
+    }
+
+    /**
+     * Writes the neighbor count followed by each neighbor's remapped ordinal, padded with -1
+     * up to the graph's max degree at level 0.
+     */
+    private void writeNeighborSection(ByteBufferIndexWriter writer, int originalOrdinal) {
+        var neighbors = view.getNeighborsIterator(0, originalOrdinal);
+        if (neighbors.size() > graph.getDegree(0)) {
+            throw new IllegalStateException(String.format(
+                    "Node %d has more neighbors %d than max degree %d -- run Builder.cleanup()!",
+                    originalOrdinal, neighbors.size(), graph.getDegree(0)));
+        }
+        writer.writeInt(neighbors.size());
+        int n = 0;
+        for (; n < neighbors.size(); n++) {
+            int newNeighbor = ordinalMapper.oldToNew(neighbors.nextInt());
+            if (newNeighbor < 0 || newNeighbor > ordinalMapper.maxOrdinal()) {
+                throw new IllegalStateException(String.format(
+                        "Neighbor ordinal out of bounds: %d/%d",
+                        newNeighbor, ordinalMapper.maxOrdinal()));
+            }
+            writer.writeInt(newNeighbor);
+        }
+        for (; n < graph.getDegree(0); n++) writer.writeInt(-1);
     }
 
     /** A not-yet-fully-written buffer destined for a fixed file offset. */
